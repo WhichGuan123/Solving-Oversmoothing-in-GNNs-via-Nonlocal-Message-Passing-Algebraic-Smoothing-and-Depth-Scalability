@@ -311,63 +311,114 @@ def run_ring_benchmark(
     noise_stds: Sequence[float],
     lrs: Sequence[float],
     seeds: Sequence[int],
-    epochs: int = 200,
+    epochs: int = 120,
     nhead: int = 4,
+    batch_size: int = 128,
+    train_size: int = 600,
+    val_size: int = 200,
+    test_size: int = 200,
     out_dir: Path = Path("deep_verify_results"),
 ) -> List[Dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    save_path = out_dir / "suite1_ring_results.json"
+
+    # Automatic resume from Google Drive / local disk if interrupted earlier
     all_rows: List[Dict] = []
-    print("\n=== Suite 1: RingTransfer Long-Range Propagation Benchmark ===")
+    if save_path.exists():
+        try:
+            all_rows = json.loads(save_path.read_text(encoding="utf-8"))
+            print(f"[Resume] Loaded {len(all_rows)} completed rows from {save_path}")
+        except Exception:
+            all_rows = []
+
+    def _find_existing(radius: int, nlayer: int, sigma: float, mode: str, seed: int):
+        for r in all_rows:
+            if (
+                r.get("radius") == radius
+                and r.get("nlayer") == nlayer
+                and abs(float(r.get("noise_std", -1)) - float(sigma)) < 1e-9
+                and r.get("mode") == mode
+                and r.get("seed") == seed
+            ):
+                return r
+        return None
+
+    def _flush():
+        save_path.write_text(json.dumps(all_rows, indent=2), encoding="utf-8")
+        if all_rows:
+            try:
+                plot_ring_results(all_rows, out_dir / "fig1_ring_scaling.png")
+            except Exception as e:
+                print(f"[Warn] Incremental plot skipped: {e}")
+
+    print("\n=== Suite 1: SymmetricRingTransfer Long-Range Propagation Benchmark ===")
     for radius, nlayer in configs:
         for sigma in noise_stds:
-            # Fair LR selection on seed 0
-            best_lr_per_mode: Dict[str, float] = {}
+            # Fair LR selection on seed 0 (reusing seed 0 run — zero duplicate training!)
             for mode in MODES:
-                best_val, best_lr = -1.0, lrs[0]
-                for lr in lrs:
-                    r = train_ring_model(
-                        mode=mode,
-                        radius=radius,
-                        nlayer=nlayer,
-                        noise_std=sigma,
-                        lr=lr,
-                        epochs=epochs,
-                        nhead=nhead,
-                        seed=seeds[0],
-                        device=device,
+                existing_s0 = _find_existing(radius, nlayer, sigma, mode, seeds[0])
+                if existing_s0 is not None:
+                    best_row_s0 = existing_s0
+                    best_lr = float(existing_s0["lr"])
+                    print(
+                        f"[Skip/Resume] D={radius:2d} L={nlayer:2d} sigma={sigma:.1f} | {mode:8s} "
+                        f"seed={seeds[0]} -> Test Acc = {best_row_s0['test_acc']*100:.2f}%"
                     )
-                    if r["val_acc"] > best_val:
-                        best_val = r["val_acc"]
-                        best_lr = lr
-                    if lr == lrs[0] and len(lrs) == 1:
-                        all_rows.append(r)
-                best_lr_per_mode[mode] = best_lr
+                else:
+                    best_row_s0 = None
+                    for lr in lrs:
+                        r = train_ring_model(
+                            mode=mode,
+                            radius=radius,
+                            nlayer=nlayer,
+                            noise_std=sigma,
+                            lr=lr,
+                            epochs=epochs,
+                            batch_size=batch_size,
+                            nhead=nhead,
+                            seed=seeds[0],
+                            device=device,
+                            train_size=train_size,
+                            val_size=val_size,
+                            test_size=test_size,
+                        )
+                        if best_row_s0 is None or r["val_acc"] > best_row_s0["val_acc"]:
+                            best_row_s0 = r
+                    best_lr = float(best_row_s0["lr"])
+                    all_rows.append(best_row_s0)
+                    _flush()
 
-            # Evaluate all seeds at each mode's fair best LR
-            for mode in MODES:
-                lr = best_lr_per_mode[mode]
-                accs = []
-                for s in seeds:
+                accs = [best_row_s0["test_acc"]]
+                for s in seeds[1:]:
+                    ex = _find_existing(radius, nlayer, sigma, mode, s)
+                    if ex is not None:
+                        accs.append(ex["test_acc"])
+                        continue
                     r = train_ring_model(
                         mode=mode,
                         radius=radius,
                         nlayer=nlayer,
                         noise_std=sigma,
-                        lr=lr,
+                        lr=best_lr,
                         epochs=epochs,
+                        batch_size=batch_size,
                         nhead=nhead,
                         seed=s,
                         device=device,
+                        train_size=train_size,
+                        val_size=val_size,
+                        test_size=test_size,
                     )
                     all_rows.append(r)
                     accs.append(r["test_acc"])
+                    _flush()
+
                 print(
-                    f"D={radius:2d} L={nlayer:2d} sigma={sigma:.1f} | {mode:8s} (lr={lr:.0e}) -> "
+                    f"D={radius:2d} L={nlayer:2d} sigma={sigma:.1f} | {mode:8s} (lr={best_lr:.0e}) -> "
                     f"Test Acc = {np.mean(accs)*100:.2f}% +/- {np.std(accs)*100:.2f}%"
                 )
 
-    (out_dir / "suite1_ring_results.json").write_text(json.dumps(all_rows, indent=2), encoding="utf-8")
-    plot_ring_results(all_rows, out_dir / "fig1_ring_scaling.png")
+    _flush()
     return all_rows
 
 
@@ -517,17 +568,36 @@ def diagnose_ring_model(
 
 def run_depth_diagnostics(
     device: torch.device,
-    radius: int = 16,
-    nlayer: int = 24,
+    radius: int = 12,
+    nlayer: int = 20,
     noise_std: float = 0.2,
-    epochs: int = 200,
+    epochs: int = 120,
     nhead: int = 4,
+    batch_size: int = 128,
+    train_size: int = 600,
+    val_size: int = 200,
+    test_size: int = 200,
     out_dir: Path = Path("deep_verify_results"),
 ) -> Dict:
     out_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"D{radius}_L{nlayer}_s{str(noise_std).replace('.', '')}"
+    save_path = out_dir / f"suite2_depth_diagnostics_{tag}.json"
     print(f"\n=== Suite 2: Deep-Layer Activity & Curse-of-Depth Diagnostics (D={radius}, L={nlayer}, sigma={noise_std}) ===")
     diagnostics = {}
+    if save_path.exists():
+        try:
+            diagnostics = json.loads(save_path.read_text(encoding="utf-8"))
+        except Exception:
+            diagnostics = {}
+
     for mode in MODES:
+        if mode in diagnostics:
+            diag = diagnostics[mode]
+            print(
+                f"[Skip/Resume] {mode:8s} | Full Test Acc={diag['test_acc']*100:.1f}% | "
+                f"Probe@L/2={diag['linear_probe_acc'][nlayer//2]*100:.1f}% -> Probe@L={diag['linear_probe_acc'][-1]*100:.1f}%"
+            )
+            continue
         lr = 3e-4 if mode != "pre" else 1e-3
         res = train_ring_model(
             mode=mode,
@@ -536,15 +606,20 @@ def run_depth_diagnostics(
             noise_std=noise_std,
             lr=lr,
             epochs=epochs,
+            batch_size=batch_size,
             nhead=nhead,
             seed=0,
             device=device,
+            train_size=train_size,
+            val_size=val_size,
+            test_size=test_size,
             return_model=True,
         )
         tr_loader, _, te_loader = res["loaders"]
         diag = diagnose_ring_model(res["model"], tr_loader, te_loader, radius=radius, device=device)
         diag["test_acc"] = res["test_acc"]
         diagnostics[mode] = diag
+        save_path.write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
         print(
             f"{mode:8s} | Full Test Acc={res['test_acc']*100:.1f}% | "
             f"Probe@L/2={diag['linear_probe_acc'][nlayer//2]*100:.1f}% -> Probe@L={diag['linear_probe_acc'][-1]*100:.1f}% | "
@@ -552,6 +627,7 @@ def run_depth_diagnostics(
         )
 
     (out_dir / "suite2_depth_diagnostics.json").write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
+    plot_depth_diagnostics(diagnostics, radius=radius, nlayer=nlayer, out_path=out_dir / f"fig2_depth_diagnostics_{tag}.png")
     plot_depth_diagnostics(diagnostics, radius=radius, nlayer=nlayer, out_path=out_dir / "fig2_depth_diagnostics.png")
     return diagnostics
 
@@ -761,7 +837,7 @@ def plot_sparse_citation(rows: List[Dict], out_path: Path) -> None:
     fig, axes = plt.subplots(2, len(datasets), figsize=(5.5 * len(datasets), 7.4), squeeze=False)
     for col, ds in enumerate(datasets):
         for row_idx, (metric, title) in enumerate([
-            ("far_acc_d4p", f"{ds.upper()}: Far Test Nodes ($d \\ge 4$ hops from train)"),
+            ("far_acc_d4p", f"{ds.upper()}: Far Test Nodes (d ≥ 4 hops from train)"),
             ("overall_acc", f"{ds.upper()}: Overall Test Accuracy (2 labels/class)"),
         ]):
             ax = axes[row_idx, col]
