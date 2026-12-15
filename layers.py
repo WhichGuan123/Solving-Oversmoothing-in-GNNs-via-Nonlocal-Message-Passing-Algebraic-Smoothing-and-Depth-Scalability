@@ -118,21 +118,43 @@ class SparseSelfAttention(nn.Module):
         self.value = nn.Linear(width, width, bias=False)
         self.output = nn.Linear(width, width, bias=False)
 
-    def forward(self, x, edges):
-        n = x.size(0)
+    def forward(self, x, edges, batch=None):
+        n, width = x.shape
+        h = self.heads
+        d_h = self.head_width
         row, col = edges
-        query = self.query(x).reshape(n, self.heads, self.head_width)
-        key = self.key(x).reshape(n, self.heads, self.head_width)
-        messages = []
-        for head in range(self.heads):
-            logits = (query[row, head] * key[col, head]).sum(dim=-1)
-            weights = softmax(logits / self.head_width**0.5, row, n)
-            messages_on_edges = weights.unsqueeze(1) * x[col]
-            aggregated = torch.zeros_like(x).index_add(0, row, messages_on_edges)
-            start = head * self.head_width
-            value_weight = self.value.weight[start:start + self.head_width]
-            message = torch.nn.functional.linear(aggregated, value_weight)
-            if self.nonlocal_mp:
-                message = message * (aggregated - x).square().sum(dim=1).mean()
-            messages.append(message)
-        return self.output(torch.cat(messages, dim=1))
+
+        query = self.query(x).view(n, h, d_h)
+        key = self.key(x).view(n, h, d_h)
+
+        # Vectorized multi-head sparse dot-product attention (exact match to per-head loop)
+        logits = (query[row] * key[col]).sum(dim=-1) * (d_h ** -0.5)  # [E, H]
+        row_exp = row.unsqueeze(1).expand(-1, h)
+        maxima = logits.new_full((n, h), -torch.inf)
+        maxima.scatter_reduce_(0, row_exp, logits.detach(), reduce="amax")
+        weights = (logits - maxima[row]).exp()
+        totals = logits.new_zeros((n, h)).scatter_add_(0, row_exp, weights)
+        weights = weights / totals[row]  # [E, H]
+
+        # Per-head neighborhood aggregation: [n, H, width]
+        messages_on_edges = weights.unsqueeze(2) * x[col].unsqueeze(1)
+        aggregated = x.new_zeros((n, h, width)).index_add(0, row, messages_on_edges)
+
+        # Per-head linear value projection: [n, H, d_h]
+        value_weight = self.value.weight.view(h, d_h, width)
+        message = torch.einsum("nhw,hdw->nhd", aggregated, value_weight)
+
+        if self.nonlocal_mp:
+            diff_sq = (aggregated - x.unsqueeze(1)).square().sum(dim=2)  # [n, H]
+            if batch is None:
+                scale = diff_sq.mean(dim=0).view(1, h, 1)
+            else:
+                num_graphs = int(batch.max().item()) + 1
+                b_exp = batch.unsqueeze(1).expand(-1, h)
+                graph_sum = diff_sq.new_zeros((num_graphs, h)).scatter_add_(0, b_exp, diff_sq)
+                ones = diff_sq.new_ones((n, 1))
+                graph_cnt = diff_sq.new_zeros((num_graphs, 1)).scatter_add_(0, batch.unsqueeze(1), ones)
+                scale = (graph_sum / graph_cnt.clamp_min(1.0))[batch].unsqueeze(2)  # [n, H, 1]
+            message = message * scale
+
+        return self.output(message.reshape(n, width))

@@ -70,12 +70,12 @@ class SANBlock(nn.Module):
         self.ffn_norm = nn.LayerNorm(width)
         self.ffn = nn.Sequential(nn.Linear(width, width), nn.ReLU(), nn.Linear(width, width))
 
-    def forward(self, x, edges):
+    def forward(self, x, edges, batch=None):
         if self.pre_norm:  # Equation (10)
-            x = x + self.attention(self.message_norm(x), edges)
+            x = x + self.attention(self.message_norm(x), edges, batch=batch)
             return x + self.ffn(self.ffn_norm(x))
         # Equations (9) and (19)
-        x = self.message_norm(x + self.attention(x, edges))
+        x = self.message_norm(x + self.attention(x, edges, batch=batch))
         return self.ffn_norm(x + self.ffn(x))
 
 
@@ -90,12 +90,32 @@ class SAN(nn.Module):
         self.blocks = nn.ModuleList(SANBlock(nhid, nhead, mode) for _ in range(nlayer))
         self.decoder = nn.Linear(nhid, nclass)
 
-    def forward(self, x, adj, degree=None, *, track_energy=True):
-        edges = adj.coalesce().indices()
+    def forward(
+        self,
+        x,
+        adj,
+        degree=None,
+        *,
+        track_energy=True,
+        batch=None,
+        return_hidden=False,
+        stop_layer=None,
+    ):
+        edges = adj.coalesce().indices() if adj.is_sparse else adj
         x = self.encoder(x)
         energies = []
-        for block in self.blocks:
-            x = block(x, edges)
+        hiddens = [x] if return_hidden else None
+        limit = len(self.blocks) if stop_layer is None else max(0, min(stop_layer, len(self.blocks)))
+        for block in self.blocks[:limit]:
+            x = block(x, edges, batch=batch)
+            if return_hidden:
+                hiddens.append(x)
             if track_energy:
+                if not adj.is_sparse:
+                    raise ValueError("track_energy=True requires a sparse adjacency matrix")
                 energies.append(LaplacianEnergy(x, adj, degree))
-        return self.decoder(x), torch.stack(energies) if track_energy else None
+        logits = self.decoder(x)
+        energy_tensor = torch.stack(energies) if (track_energy and energies) else None
+        if return_hidden:
+            return logits, energy_tensor, hiddens
+        return logits, energy_tensor
